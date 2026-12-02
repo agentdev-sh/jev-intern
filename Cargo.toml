@@ -32,7 +32,7 @@ dirs = "6"
 clap = { version = "4", features = ["derive"] }
 
 # SQLite (system libsqlite3)
-rusqlite = { version = "0.32" }
+rusqlite = { version = "0.43" }
 
 # Wayland & UI rendering
 wayland-client = "0.31"
