@@ -12,6 +12,70 @@ Intern searches your files and Chrome history locally, then [Jev](https://docs.t
 
 The first five examples show live Jev ranking against single targets. The final example uses the current panel's scopes and Actions menu to group three apps, save them as `Writing mode`, and recall the workspace by name.
 
+## Linux and Wayland (Rust)
+
+Intern also ships as a native Rust application for Linux and Wayland (`Cargo.toml`, `src/`), built directly on `wayland-client`, `wlr-layer-shell` (with `xdg-shell` fallback), `xkbcommon`, `tiny-skia`, `cosmic-text`, and `ksni` (StatusNotifierItem tray).
+
+### Requirements
+
+- Rust toolchain (`cargo` / `rustc`) and system `sqlite3` (`libsqlite3`)
+- A Wayland compositor (`niri`, `hyprland`, `sway`, `river`, `labwc`, GNOME, KDE)
+- Optional runtime utilities: `wl-clipboard` (`wl-copy`/`wl-paste`), `xdg-open` / `gio`, `gsettings`, `nmcli` or `rfkill`, `makoctl`/`swaync-client`/`dunstctl`
+
+### Build and run on Linux
+
+```sh
+export TYPESAFE_API_KEY=...        # optional; local search works without a key
+cargo build --release
+./run.sh --show                    # builds Release and opens the Wayland HUD
+```
+
+Or run as a background daemon for instant toggling via Unix IPC (`$XDG_RUNTIME_DIR/intern.sock`):
+
+```sh
+intern --daemon                    # starts hidden with a StatusNotifierItem tray icon
+intern toggle                      # toggles the Wayland overlay HUD immediately
+intern settings                    # opens Settings
+intern quit                        # quits the daemon
+```
+
+Bind a compositor shortcut to `intern toggle`:
+
+- **Niri** (`~/.config/niri/config.kdl`): `Alt+Space { spawn "intern" "toggle"; }`
+- **Hyprland** (`~/.config/hypr/hyprland.conf`): `bind = ALT, SPACE, exec, intern toggle`
+- **Sway** (`~/.config/sway/config`): `bindsym Mod1+space exec intern toggle`
+
+Optional systemd user unit and desktop entry are provided in [`linux/intern.service`](linux/intern.service) and [`linux/intern.desktop`](linux/intern.desktop).
+
+### Linux keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+K` | Open or close Actions |
+| `Ctrl+Y` | Quick Preview the selected file |
+| `Ctrl+R` | Reveal the selected app or file in your file manager (`org.freedesktop.FileManager1`) |
+| `Ctrl+Shift+C` | Copy path, link, result or group values |
+| `Ctrl+P` | Pin or unpin |
+| `Ctrl+Shift+Space` / `Ctrl+Space` | Include or exclude the selected item in a group |
+| `Tab` / `Shift+Tab` | Next / previous scope |
+| `Ctrl+,` | Open Settings |
+| `Ctrl+Q` | Quit Intern |
+
+### Linux data & privacy locations
+
+- Settings (mode `0600`): `$XDG_CONFIG_HOME/intern/settings.json` (also supports 1Password `op://...` secret references resolved in-memory via `op read`)
+- Personal library (pins, aliases, workspaces): `$XDG_DATA_HOME/intern/library.json`
+- Instant-startup index cache: `$XDG_CACHE_HOME/intern/index.json`
+- User scripts (runnable as shortcuts): `$XDG_DATA_HOME/intern/scripts` or `$XDG_CONFIG_HOME/intern/scripts`
+- Browser history (read-only + WAL snapshot fallback): Chrome, Chromium, Brave, Vivaldi, Edge, Firefox, Zen, LibreWolf
+- Recently-opened file evidence: Freedesktop `~/.local/share/recently-used.xbel` + Intern launch history
+
+### Run the Rust test suite
+
+```sh
+cargo test
+```
+
 ## Download for Mac
 
 [Download Intern.dmg](https://github.com/dabit3/intern/releases/latest/download/Intern.dmg) from [GitHub Releases](https://github.com/dabit3/intern/releases/latest). Requires macOS 14 or later on Apple silicon or Intel. You do not need Xcode or a terminal.

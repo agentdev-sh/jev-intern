@@ -1,0 +1,13 @@
+[Unit]
+Description=Intern Wayland semantic launcher daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/intern --daemon
+KillMode=process
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

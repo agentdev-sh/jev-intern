@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Intern
+Comment=Find apps, files, and browser history the way you remember them
+Exec=intern toggle
+Icon=system-search-symbolic
+Terminal=false
+Categories=Utility;
+StartupNotify=false
