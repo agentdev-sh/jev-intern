@@ -1,0 +1,53 @@
+[package]
+name = "intern"
+version = "0.2.2"
+edition = "2024"
+description = "Native Linux/Wayland launcher powered by local search and TypeSafe Jev semantic ranking"
+license = "MIT"
+
+[[bin]]
+name = "intern"
+path = "src/main.rs"
+
+[lib]
+name = "intern"
+path = "src/lib.rs"
+
+[dependencies]
+# Async & HTTP
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process", "io-util", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Serialization & data
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+unicode-normalization = "0.1"
+httpdate = "1"
+percent-encoding = "2"
+dirs = "6"
+clap = { version = "4", features = ["derive"] }
+
+# SQLite (system libsqlite3)
+rusqlite = { version = "0.32" }
+
+# Wayland & UI rendering
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+calloop = { version = "0.14", features = ["executor"] }
+calloop-wayland-source = "0.4"
+xkbcommon = { version = "0.8", features = ["wayland"] }
+tiny-skia = "0.12"
+cosmic-text = "0.19"
+resvg = "0.49"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+memmap2 = "0.9"
+libc = "0.2"
+tempfile = "3"
+
+# System tray (StatusNotifierItem over D-Bus)
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }

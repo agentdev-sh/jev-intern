@@ -1,8 +1,12 @@
 #!/bin/sh
-# Builds the Debug app and launches it from the shell so TYPESAFE_API_KEY is inherited.
-# Usage: ./run.sh [--show]
+# Builds and launches Intern from the shell so TYPESAFE_API_KEY is inherited.
+# Usage: ./run.sh [--show] [--daemon]
 set -e
 cd "$(dirname "$0")"
+if [ "$(uname -s)" = "Linux" ]; then
+  cargo build --release
+  exec "$PWD/target/release/intern" "$@"
+fi
 APP="$PWD/build/Build/Products/Debug/Intern.app"
 xcrun swift -e '
 import AppKit
