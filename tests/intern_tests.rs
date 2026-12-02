@@ -16,6 +16,7 @@ use intern::config::Settings;
 use intern::deep_search::{DeepSearch, RecentlyUsedXbel};
 use intern::executor::{parse_desktop_exec, Executor};
 use intern::fuzzy::{Document, Fuzzy, Query};
+use intern::hotkey::{patch_niri_kdl, HotkeySpec};
 use intern::index_store::IndexStore;
 use intern::ipc::IpcCommand;
 use intern::jev_client::{JevClient, JevFailure, JevResult};
@@ -545,6 +546,8 @@ fn index_store_settings_stats_and_executor_validation() {
         include_deep_search: false,
         include_browser_history: true,
         local_only: true,
+        debounce_ms: 450,
+        hotkey: "Super+Space".into(),
     };
     cfg.save(&cfg_path).unwrap();
     assert_eq!(Settings::load(&cfg_path), cfg);
@@ -600,6 +603,7 @@ fn model_state_machine_and_headless_rendering() {
             include_deep_search: true,
             include_browser_history: true,
             local_only: false,
+            ..Settings::default()
         },
         Some(tmp.path().join("settings.json")),
         PersonalLibrary::in_memory(),
@@ -911,4 +915,56 @@ fn keystroke_debounce_prevents_mid_typing_and_backspace_requests() {
     model.handle_event(ModelEvent::DebounceJudgment(gen_now));
     assert!(!model.is_debouncing());
     assert_eq!(backend.jev_requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn configurable_debounce_and_hotkey_compositor_patching() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let mut model = InternModel::new(
+        Settings::default(),
+        Some(cfg_path.clone()),
+        PersonalLibrary::in_memory(),
+        None,
+        Arc::new(NullBackend),
+    );
+    assert_eq!(model.judgment_delay, Duration::from_millis(350));
+
+    model.adjust_debounce_ms(150);
+    assert_eq!(model.settings.debounce_ms, 500);
+    assert_eq!(model.judgment_delay, Duration::from_millis(500));
+    assert_eq!(model.deep_search_delay, Duration::from_millis(250));
+
+    model.adjust_debounce_ms(-1000);
+    assert_eq!(model.settings.debounce_ms, 50);
+    assert_eq!(model.judgment_delay, Duration::from_millis(50));
+
+    model.set_hotkey("super+shift+space", false);
+    assert_eq!(model.settings.hotkey, "Super+Shift+Space");
+    let reloaded = Settings::load(&cfg_path);
+    assert_eq!(reloaded.debounce_ms, 50);
+    assert_eq!(reloaded.hotkey, "Super+Shift+Space");
+
+    let spec = HotkeySpec::parse("Super+Space").unwrap();
+    assert_eq!(spec.to_niri_chord(), "Mod+Space");
+    assert_eq!(
+        spec.to_hyprland_bind(),
+        "bind = SUPER, SPACE, exec, intern toggle # intern-hotkey"
+    );
+    assert_eq!(
+        spec.to_sway_bind(),
+        "bindsym Mod4+space exec intern toggle # intern-hotkey"
+    );
+
+    let kdl = "binds {\n    Mod+T { spawn \"alacritty\"; }\n}\n";
+    let patched = patch_niri_kdl(kdl, "    Mod+Space { spawn \"intern\" \"toggle\"; } // intern-hotkey");
+    assert!(patched.contains("Mod+T { spawn \"alacritty\"; }"));
+    assert!(patched.contains("Mod+Space { spawn \"intern\" \"toggle\"; } // intern-hotkey"));
+
+    let updated = patch_niri_kdl(
+        &patched,
+        "    Alt+Space { spawn \"intern\" \"toggle\"; } // intern-hotkey",
+    );
+    assert!(!updated.contains("Mod+Space"));
+    assert!(updated.contains("Alt+Space { spawn \"intern\" \"toggle\"; } // intern-hotkey"));
 }

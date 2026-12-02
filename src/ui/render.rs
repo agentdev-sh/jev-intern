@@ -24,7 +24,7 @@ pub const FOOTER_HEIGHT: f32 = 40.0;
 pub const MAX_ROWS: usize = 7;
 pub const EMPTY_HEIGHT: f32 = 96.0;
 pub const FEEDBACK_HEIGHT: f32 = 32.0;
-pub const SETTINGS_BODY_HEIGHT: f32 = 332.0;
+pub const SETTINGS_BODY_HEIGHT: f32 = 388.0;
 pub const PREVIEW_BODY_HEIGHT: f32 = 392.0;
 pub const CORNER_RADIUS: f32 = 18.0;
 
@@ -120,6 +120,10 @@ pub enum HitTarget {
     SettingsToggleDeepSearch,
     SettingsToggleBrowserHistory,
     SettingsToggleLocalOnly,
+    SettingsDebounceDown,
+    SettingsDebounceUp,
+    SettingsRecordHotkey,
+    SettingsApplyHotkey,
     SettingsClearHistory,
     SettingsClose,
     PreviewClose,
@@ -1562,11 +1566,131 @@ impl Renderer {
             y += 36.0;
         }
 
-        y += 8.0;
+        y += 6.0;
+        // Keystroke delay stepper
+        self.draw_text(
+            pixmap,
+            "Keystroke delay (online ranking debounce)",
+            32.0,
+            y + 7.0,
+            w - 220.0,
+            13.0,
+            Weight::NORMAL,
+            Family::SansSerif,
+            theme::text(),
+            scale,
+        );
+        let plus_bounds = Bounds {
+            x: w - 24.0 - 30.0,
+            y: y + 2.0,
+            w: 30.0,
+            h: 26.0,
+        };
+        let val_w = 68.0;
+        let val_x = plus_bounds.x - val_w - 6.0;
+        let minus_bounds = Bounds {
+            x: val_x - 36.0,
+            y: y + 2.0,
+            w: 30.0,
+            h: 26.0,
+        };
+        self.draw_button(pixmap, minus_bounds, "−", theme::surface(), theme::text(), hover_pos, scale);
+        let delay_label = format!("{} ms", model.settings.clamped_debounce_ms());
+        let dlw = self.measure_text(&delay_label, 12.0, Weight::MEDIUM, Family::Monospace);
+        self.draw_text(
+            pixmap,
+            &delay_label,
+            val_x + ((val_w - dlw) / 2.0).max(0.0),
+            y + 7.5,
+            val_w,
+            12.0,
+            Weight::MEDIUM,
+            Family::Monospace,
+            theme::accent(),
+            scale,
+        );
+        self.draw_button(pixmap, plus_bounds, "+", theme::surface(), theme::text(), hover_pos, scale);
+        regions.push(HitRegion {
+            bounds: minus_bounds,
+            target: HitTarget::SettingsDebounceDown,
+        });
+        regions.push(HitRegion {
+            bounds: plus_bounds,
+            target: HitTarget::SettingsDebounceUp,
+        });
+
+        y += 38.0;
+        // Global keybinding recorder & compositor sync
+        self.draw_text(
+            pixmap,
+            "Global shortcut",
+            32.0,
+            y + 7.0,
+            160.0,
+            13.0,
+            Weight::NORMAL,
+            Family::SansSerif,
+            theme::text(),
+            scale,
+        );
+        let apply_bounds = Bounds {
+            x: w - 24.0 - 64.0,
+            y: y + 2.0,
+            w: 64.0,
+            h: 26.0,
+        };
+        let record_w = 144.0;
+        let record_bounds = Bounds {
+            x: apply_bounds.x - record_w - 8.0,
+            y: y + 2.0,
+            w: record_w,
+            h: 26.0,
+        };
+        let record_label = if model.settings_recording_hotkey {
+            "Press shortcut…".to_string()
+        } else {
+            model.settings.hotkey.clone()
+        };
+        self.draw_button(
+            pixmap,
+            record_bounds,
+            &record_label,
+            if model.settings_recording_hotkey {
+                theme::rgba(0.42, 0.78, 1.0, 0.22)
+            } else {
+                theme::surface()
+            },
+            if model.settings_recording_hotkey {
+                theme::accent()
+            } else {
+                theme::text()
+            },
+            hover_pos,
+            scale,
+        );
+        self.draw_button(
+            pixmap,
+            apply_bounds,
+            "Apply",
+            theme::surface(),
+            theme::accent(),
+            hover_pos,
+            scale,
+        );
+        regions.push(HitRegion {
+            bounds: record_bounds,
+            target: HitTarget::SettingsRecordHotkey,
+        });
+        regions.push(HitRegion {
+            bounds: apply_bounds,
+            target: HitTarget::SettingsApplyHotkey,
+        });
+
+        y += 36.0;
         let clear_bounds = Bounds {
             x: 24.0,
             y,
-            w: 184.0,
+            w: 176.0,
             h: 30.0,
         };
         self.draw_button(
@@ -1587,17 +1711,24 @@ impl Renderer {
             target: HitTarget::SettingsClearHistory,
         });
 
-        y += 42.0;
+        let hint_text = model
+            .settings_hotkey_status
+            .as_deref()
+            .unwrap_or("Click shortcut to record · Apply updates Niri / Hyprland / Sway config.");
         self.draw_text(
             pixmap,
-            "Wayland shortcut: bind Alt+Space to `intern toggle` in your compositor (niri / hyprland / sway).",
-            24.0,
-            y,
-            w - 48.0,
+            hint_text,
+            212.0,
+            y + 8.0,
+            w - 236.0,
             11.0,
             Weight::NORMAL,
             Family::SansSerif,
-            theme::faint(),
+            if model.settings_hotkey_status.is_some() {
+                theme::ready()
+            } else {
+                theme::faint()
+            },
             scale,
         );
     }

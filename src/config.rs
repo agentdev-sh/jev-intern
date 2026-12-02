@@ -15,10 +15,27 @@ pub struct Settings {
     pub include_browser_history: bool,
     #[serde(default)]
     pub local_only: bool,
+    #[serde(default = "default_debounce_ms")]
+    pub debounce_ms: u64,
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+pub const DEFAULT_DEBOUNCE_MS: u64 = 350;
+pub const MIN_DEBOUNCE_MS: u64 = 50;
+pub const MAX_DEBOUNCE_MS: u64 = 2_000;
+pub const DEFAULT_HOTKEY: &str = "Alt+Space";
+
+fn default_debounce_ms() -> u64 {
+    DEFAULT_DEBOUNCE_MS
+}
+
+fn default_hotkey() -> String {
+    DEFAULT_HOTKEY.to_string()
 }
 
 impl Default for Settings {
@@ -28,11 +45,17 @@ impl Default for Settings {
             include_deep_search: true,
             include_browser_history: true,
             local_only: false,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
+            hotkey: DEFAULT_HOTKEY.to_string(),
         }
     }
 }
 
 impl Settings {
+    pub fn clamped_debounce_ms(&self) -> u64 {
+        self.debounce_ms.clamp(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS)
+    }
+
     pub fn standard_path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))

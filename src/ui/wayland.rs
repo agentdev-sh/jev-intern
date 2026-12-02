@@ -13,9 +13,9 @@ use memmap2::MmapMut;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
@@ -25,6 +25,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use xkbcommon::xkb;
 
 use crate::executor::command_exists;
+use crate::hotkey::HotkeySpec;
 use crate::ipc::{self, IpcCommand};
 use crate::model::{InternAction, InternModel, ModelEvent};
 use crate::ui::render::{
@@ -57,6 +58,8 @@ pub fn run_wayland_app(
         .bind(&qh, 4..=6, ())
         .or_else(|_| globals.bind(&qh, 1..=4, ()))
         .map_err(|e| format!("Wayland compositor unavailable: {e}"))?;
+    let subcompositor: Option<wl_subcompositor::WlSubcompositor> =
+        globals.bind(&qh, 1..=1, ()).ok();
     let shm: wl_shm::WlShm = globals
         .bind(&qh, 1..=1, ())
         .map_err(|e| format!("Wayland wl_shm unavailable: {e}"))?;
@@ -84,6 +87,7 @@ pub fn run_wayland_app(
         qh,
         loop_handle.clone(),
         compositor,
+        subcompositor,
         shm,
         layer_shell,
         xdg_wm_base,
@@ -164,11 +168,25 @@ pub fn run_wayland_app(
     Ok(())
 }
 
+type ShmBufferSlot = (wl_buffer::WlBuffer, wl_shm_pool::WlShmPool, MmapMut, OwnedFd);
+
 enum ShellSurface {
+    /// Fullscreen transparent overlay layer surface + subsurface HUD (click outside hides!).
+    BackdropLayer {
+        layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        backdrop_surface: wl_surface::WlSurface,
+        backdrop_viewport: wp_viewport::WpViewport,
+        backdrop_buffer: Option<ShmBufferSlot>,
+        subsurface: wl_subsurface::WlSubsurface,
+        output_width: u32,
+        output_height: u32,
+    },
+    /// Direct layer surface fallback when subcompositor or viewporter is unavailable.
     Layer(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1),
     Xdg {
         xdg_surface: xdg_surface::XdgSurface,
         toplevel: xdg_toplevel::XdgToplevel,
+        was_activated: bool,
     },
 }
 
@@ -182,6 +200,7 @@ struct WaylandState {
     qh: QueueHandle<Self>,
     _loop_handle: LoopHandle<'static, Self>,
     compositor: wl_compositor::WlCompositor,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: wl_shm::WlShm,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -196,7 +215,7 @@ struct WaylandState {
     shell_surface: Option<ShellSurface>,
     fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     viewport: Option<wp_viewport::WpViewport>,
-    active_buffer: Option<(wl_buffer::WlBuffer, wl_shm_pool::WlShmPool, MmapMut, OwnedFd)>,
+    active_buffer: Option<ShmBufferSlot>,
 
     // Display & sizing state
     visible: bool,
@@ -223,6 +242,7 @@ struct WaylandState {
 
     hover_pos: Option<(f32, f32)>,
     pointer_inside: bool,
+    pointer_on_backdrop: bool,
     last_click: Option<(Instant, usize)>,
     scroll_offset: f32,
     hit_regions: Vec<HitRegion>,
@@ -240,6 +260,7 @@ impl WaylandState {
         qh: QueueHandle<Self>,
         loop_handle: LoopHandle<'static, Self>,
         compositor: wl_compositor::WlCompositor,
+        subcompositor: Option<wl_subcompositor::WlSubcompositor>,
         shm: wl_shm::WlShm,
         layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
         xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -253,6 +274,7 @@ impl WaylandState {
             qh,
             _loop_handle: loop_handle,
             compositor,
+            subcompositor,
             shm,
             layer_shell,
             xdg_wm_base,
@@ -287,6 +309,7 @@ impl WaylandState {
             repeat_key: None,
             hover_pos: None,
             pointer_inside: false,
+            pointer_on_backdrop: false,
             last_click: None,
             scroll_offset: 0.0,
             hit_regions: Vec::new(),
@@ -350,23 +373,65 @@ impl WaylandState {
         self.repeat_key = None;
         self.pending_shrink = None;
         self.hover_pos = None;
+        self.pointer_inside = false;
+        self.pointer_on_backdrop = false;
         self.destroy_surface();
         self.model.reset();
     }
 
     fn create_surface(&mut self) {
         self.destroy_surface();
-        let surface = self.compositor.create_surface(&self.qh, ());
+        let hud_surface = self.compositor.create_surface(&self.qh, ());
         if let Some(ref mgr) = self.fractional_scale_mgr {
-            self.fractional_scale = Some(mgr.get_fractional_scale(&surface, &self.qh, ()));
+            self.fractional_scale = Some(mgr.get_fractional_scale(&hud_surface, &self.qh, ()));
         }
         if let Some(ref vp) = self.viewporter {
-            self.viewport = Some(vp.get_viewport(&surface, &self.qh, ()));
+            self.viewport = Some(vp.get_viewport(&hud_surface, &self.qh, ()));
         }
 
-        if let Some(ref layer_shell) = self.layer_shell {
+        if let (Some(layer_shell), Some(subcompositor), Some(viewporter)) = (
+            self.layer_shell.as_ref(),
+            self.subcompositor.as_ref(),
+            self.viewporter.as_ref(),
+        ) {
+            let backdrop_surface = self.compositor.create_surface(&self.qh, ());
+            let backdrop_viewport = viewporter.get_viewport(&backdrop_surface, &self.qh, ());
             let layer_surface = layer_shell.get_layer_surface(
-                &surface,
+                &backdrop_surface,
+                None,
+                zwlr_layer_shell_v1::Layer::Overlay,
+                "intern".to_string(),
+                &self.qh,
+                (),
+            );
+            layer_surface.set_anchor(
+                zwlr_layer_surface_v1::Anchor::Top
+                    | zwlr_layer_surface_v1::Anchor::Bottom
+                    | zwlr_layer_surface_v1::Anchor::Left
+                    | zwlr_layer_surface_v1::Anchor::Right,
+            );
+            layer_surface.set_size(0, 0);
+            layer_surface
+                .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+            layer_surface.set_exclusive_zone(-1);
+
+            let subsurface =
+                subcompositor.get_subsurface(&hud_surface, &backdrop_surface, &self.qh, ());
+            subsurface.set_desync();
+            backdrop_surface.commit();
+
+            self.shell_surface = Some(ShellSurface::BackdropLayer {
+                layer_surface,
+                backdrop_surface,
+                backdrop_viewport,
+                backdrop_buffer: None,
+                subsurface,
+                output_width: 0,
+                output_height: 0,
+            });
+        } else if let Some(ref layer_shell) = self.layer_shell {
+            let layer_surface = layer_shell.get_layer_surface(
+                &hud_surface,
                 None,
                 zwlr_layer_shell_v1::Layer::Overlay,
                 "intern".to_string(),
@@ -379,22 +444,23 @@ impl WaylandState {
             layer_surface
                 .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
             layer_surface.set_exclusive_zone(-1);
-            surface.commit();
+            hud_surface.commit();
             self.shell_surface = Some(ShellSurface::Layer(layer_surface));
         } else if let Some(ref xdg) = self.xdg_wm_base {
-            let xdg_surface = xdg.get_xdg_surface(&surface, &self.qh, ());
+            let xdg_surface = xdg.get_xdg_surface(&hud_surface, &self.qh, ());
             let toplevel = xdg_surface.get_toplevel(&self.qh, ());
             toplevel.set_title("Intern".to_string());
             toplevel.set_app_id("intern".to_string());
             toplevel.set_min_size(self.logical_width as i32, self.logical_height as i32);
             toplevel.set_max_size(self.logical_width as i32, self.logical_height as i32);
-            surface.commit();
+            hud_surface.commit();
             self.shell_surface = Some(ShellSurface::Xdg {
                 xdg_surface,
                 toplevel,
+                was_activated: false,
             });
         }
-        self.surface = Some(surface);
+        self.surface = Some(hud_surface);
     }
 
     fn destroy_surface(&mut self) {
@@ -404,10 +470,28 @@ impl WaylandState {
         }
         if let Some(shell) = self.shell_surface.take() {
             match shell {
+                ShellSurface::BackdropLayer {
+                    layer_surface,
+                    backdrop_surface,
+                    backdrop_viewport,
+                    backdrop_buffer,
+                    subsurface,
+                    ..
+                } => {
+                    subsurface.destroy();
+                    if let Some((buf, pool, _, _)) = backdrop_buffer {
+                        buf.destroy();
+                        pool.destroy();
+                    }
+                    backdrop_viewport.destroy();
+                    layer_surface.destroy();
+                    backdrop_surface.destroy();
+                }
                 ShellSurface::Layer(ls) => ls.destroy(),
                 ShellSurface::Xdg {
                     xdg_surface,
                     toplevel,
+                    ..
                 } => {
                     toplevel.destroy();
                     xdg_surface.destroy();
@@ -458,6 +542,24 @@ impl WaylandState {
         self.logical_height = height;
         if let Some(ref shell) = self.shell_surface {
             match shell {
+                ShellSurface::BackdropLayer {
+                    backdrop_surface,
+                    subsurface,
+                    output_width,
+                    output_height,
+                    ..
+                } => {
+                    // Subsurface resizes instantaneously with zero compositor configure round-trip!
+                    if *output_width > 0 && *output_height > 0 {
+                        let x = ((*output_width as f32 - self.logical_width) / 2.0).max(0.0) as i32;
+                        let max_y = (*output_height as f32 - self.logical_height).max(0.0);
+                        let y = ((*output_height as f32) * 0.16).clamp(32.0, 160.0).min(max_y) as i32;
+                        subsurface.set_position(x, y);
+                        backdrop_surface.commit();
+                    }
+                    self.needs_redraw = true;
+                    return;
+                }
                 ShellSurface::Layer(ls) => {
                     ls.set_size(self.logical_width as u32, self.logical_height as u32);
                     if let Some(ref surface) = self.surface {
@@ -658,6 +760,29 @@ impl WaylandState {
 
         // Settings overlay keys
         if self.model.settings_visible {
+            if self.model.settings_recording_hotkey {
+                if raw_sym == KEY_Escape && !self.ctrl && !self.alt && !self.super_key {
+                    if !is_repeat {
+                        self.model.settings_recording_hotkey = false;
+                        self.after_model_change();
+                    }
+                    return;
+                }
+                if !is_repeat && !is_modifier_sym(raw_sym) {
+                    if let Some(key_name) = keysym_to_hotkey_name(raw_sym) {
+                        let spec = HotkeySpec {
+                            ctrl: self.ctrl,
+                            alt: self.alt,
+                            shift: self.shift,
+                            super_key: self.super_key,
+                            key: key_name,
+                        };
+                        self.model.set_hotkey(&spec.display(), true);
+                        self.after_model_change();
+                    }
+                }
+                return;
+            }
             if raw_sym == KEY_Escape {
                 if !is_repeat {
                     self.model.settings_visible = false;
@@ -970,6 +1095,24 @@ impl WaylandState {
                 self.model.toggle_local_only();
                 self.after_model_change();
             }
+            HitTarget::SettingsDebounceDown => {
+                self.model.adjust_debounce_ms(-50);
+                self.after_model_change();
+            }
+            HitTarget::SettingsDebounceUp => {
+                self.model.adjust_debounce_ms(50);
+                self.after_model_change();
+            }
+            HitTarget::SettingsRecordHotkey => {
+                self.model.settings_recording_hotkey = !self.model.settings_recording_hotkey;
+                self.model.settings_hotkey_status = None;
+                self.after_model_change();
+            }
+            HitTarget::SettingsApplyHotkey => {
+                let hk = self.model.settings.hotkey.clone();
+                self.model.set_hotkey(&hk, true);
+                self.after_model_change();
+            }
             HitTarget::SettingsClearHistory => {
                 self.model.clear_history();
                 self.after_model_change();
@@ -1004,6 +1147,51 @@ fn create_shm_file(size: usize) -> std::io::Result<std::fs::File> {
     };
     file.set_len(size as u64)?;
     Ok(file)
+}
+
+#[allow(non_upper_case_globals)]
+fn is_modifier_sym(sym: u32) -> bool {
+    use xkb::keysyms::*;
+    matches!(
+        sym,
+        KEY_Shift_L
+            | KEY_Shift_R
+            | KEY_Control_L
+            | KEY_Control_R
+            | KEY_Alt_L
+            | KEY_Alt_R
+            | KEY_Super_L
+            | KEY_Super_R
+            | KEY_Meta_L
+            | KEY_Meta_R
+            | KEY_Caps_Lock
+            | KEY_ISO_Level3_Shift
+    )
+}
+
+fn keysym_to_hotkey_name(sym: u32) -> Option<String> {
+    use xkb::keysyms::*;
+    #[allow(non_upper_case_globals)]
+    match sym {
+        KEY_space => Some("Space".to_string()),
+        KEY_Return | KEY_KP_Enter => Some("Return".to_string()),
+        KEY_Tab | KEY_ISO_Left_Tab => Some("Tab".to_string()),
+        KEY_slash => Some("Slash".to_string()),
+        KEY_semicolon => Some("Semicolon".to_string()),
+        KEY_comma => Some("Comma".to_string()),
+        KEY_period => Some("Period".to_string()),
+        KEY_F1..=KEY_F12 => Some(format!("F{}", sym - KEY_F1 + 1)),
+        _ => {
+            let name = xkb::keysym_get_name(xkb::Keysym::new(sym));
+            if name.is_empty() || name == "NoSymbol" {
+                None
+            } else if name.len() == 1 {
+                Some(name.to_uppercase())
+            } else {
+                Some(name)
+            }
+        }
+    }
 }
 
 fn is_printable(text: &str) -> bool {
@@ -1044,6 +1232,30 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for WaylandState {
         _: &mut Self,
         _: &wl_compositor::WlCompositor,
         _: wl_compositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wl_subcompositor::WlSubcompositor,
+        _: wl_subcompositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_subsurface::WlSubsurface, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wl_subsurface::WlSubsurface,
+        _: wl_subsurface::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -1192,7 +1404,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
         event: zwlr_layer_surface_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_layer_surface_v1::Event::Configure {
@@ -1201,11 +1413,58 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
                 height,
             } => {
                 layer_surface.ack_configure(serial);
-                if width > 0 {
-                    state.logical_width = width as f32;
+                let mut is_backdrop = false;
+                if let Some(ShellSurface::BackdropLayer {
+                    backdrop_surface,
+                    backdrop_viewport,
+                    backdrop_buffer,
+                    subsurface,
+                    output_width,
+                    output_height,
+                    ..
+                }) = state.shell_surface.as_mut()
+                {
+                    is_backdrop = true;
+                    let ow = width.max(PANEL_WIDTH as u32);
+                    let oh = height.max(400);
+                    *output_width = ow;
+                    *output_height = oh;
+                    let hud_x = ((ow as f32 - state.logical_width) / 2.0).max(0.0) as i32;
+                    let max_y = (oh as f32 - state.logical_height).max(0.0);
+                    let hud_y = ((oh as f32) * 0.16).clamp(32.0, 160.0).min(max_y) as i32;
+                    subsurface.set_position(hud_x, hud_y);
+
+                    if backdrop_buffer.is_none() {
+                        if let Ok(file) = create_shm_file(4) {
+                            if let Ok(mut mmap) = unsafe { MmapMut::map_mut(&file) } {
+                                mmap.fill(0);
+                                let owned_fd: OwnedFd = file.into();
+                                let pool = state.shm.create_pool(owned_fd.as_fd(), 4, qh, ());
+                                let buf = pool.create_buffer(
+                                    0,
+                                    1,
+                                    1,
+                                    4,
+                                    wl_shm::Format::Argb8888,
+                                    qh,
+                                    (),
+                                );
+                                backdrop_surface.attach(Some(&buf), 0, 0);
+                                *backdrop_buffer = Some((buf, pool, mmap, owned_fd));
+                            }
+                        }
+                    }
+                    backdrop_viewport.set_destination(ow as i32, oh as i32);
+                    backdrop_surface.damage_buffer(0, 0, 1, 1);
+                    backdrop_surface.commit();
                 }
-                if height > 0 {
-                    state.logical_height = height as f32;
+                if !is_backdrop {
+                    if width > 0 {
+                        state.logical_width = width as f32;
+                    }
+                    if height > 0 {
+                        state.logical_height = height as f32;
+                    }
                 }
                 state.configured = true;
                 state.needs_redraw = true;
@@ -1260,12 +1519,33 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
                 if width > 0 {
                     state.logical_width = width as f32;
                 }
                 if height > 0 {
                     state.logical_height = height as f32;
+                }
+                let activated = states.chunks_exact(4).any(|chunk| {
+                    u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                        == xdg_toplevel::State::Activated as u32
+                });
+                let mut lost_focus = false;
+                if let Some(ShellSurface::Xdg { was_activated, .. }) = state.shell_surface.as_mut()
+                {
+                    if *was_activated && !activated {
+                        lost_focus = true;
+                    }
+                    if activated {
+                        *was_activated = true;
+                    }
+                }
+                if lost_focus && state.visible && !state.model.is_executing {
+                    state.hide();
                 }
             }
             xdg_toplevel::Event::Close => {
@@ -1392,12 +1672,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
             },
             wl_keyboard::Event::Leave { .. } => {
                 state.repeat_key = None;
-                // Hide when focus leaves the launcher (unless executing or in Settings/Preview)
-                if state.visible
-                    && !state.model.is_executing
-                    && !state.model.settings_visible
-                    && state.model.preview_path.is_none()
-                {
+                // Always hide into the background when focus leaves the launcher.
+                if state.visible && !state.model.is_executing {
                     state.hide();
                 }
             }
@@ -1417,16 +1693,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
     ) {
         match event {
             wl_pointer::Event::Enter {
+                surface,
                 surface_x,
                 surface_y,
                 ..
             } => {
-                state.pointer_inside = true;
-                state.hover_pos = Some((surface_x as f32, surface_y as f32));
+                let on_backdrop = matches!(
+                    state.shell_surface.as_ref(),
+                    Some(ShellSurface::BackdropLayer { backdrop_surface, .. })
+                        if backdrop_surface.id() == surface.id()
+                );
+                state.pointer_on_backdrop = on_backdrop;
+                if on_backdrop {
+                    state.pointer_inside = false;
+                    state.hover_pos = None;
+                } else {
+                    state.pointer_inside = true;
+                    state.hover_pos = Some((surface_x as f32, surface_y as f32));
+                }
                 state.needs_redraw = true;
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_inside = false;
+                state.pointer_on_backdrop = false;
                 state.hover_pos = None;
                 state.needs_redraw = true;
             }
@@ -1435,15 +1724,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                state.hover_pos = Some((surface_x as f32, surface_y as f32));
-                state.needs_redraw = true;
+                if !state.pointer_on_backdrop {
+                    state.hover_pos = Some((surface_x as f32, surface_y as f32));
+                    state.needs_redraw = true;
+                }
             }
             wl_pointer::Event::Button {
                 button,
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } => {
-                if button == BTN_LEFT {
+                if state.pointer_on_backdrop {
+                    if !state.model.is_executing {
+                        state.hide();
+                    }
+                } else if button == BTN_LEFT {
                     if let Some((x, y)) = state.hover_pos {
                         state.handle_click(x, y);
                     }

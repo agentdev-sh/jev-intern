@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use crate::candidate::{ActionKind, Candidate, Payload, SystemToggle};
-use crate::config::Settings;
+use crate::config::{Settings, MAX_DEBOUNCE_MS, MIN_DEBOUNCE_MS};
 use crate::context::capture_context;
 use crate::deep_search::{DeepSearch, RecentlyUsedXbel};
 use crate::executor::{Executor, Outcome};
 use crate::fuzzy::Document;
+use crate::hotkey::{apply_compositor_hotkey, HotkeySpec};
 use crate::index_store::IndexStore;
 use crate::jev_client::{JevClient, JevFailure, JevResult};
 use crate::jev_questions::{JevJudgment, JevQuestions, JevRequest, LaunchContext};
@@ -372,6 +373,8 @@ pub struct InternModel {
     pub settings_visible: bool,
     pub settings_api_key_draft: String,
     pub settings_history_cleared: bool,
+    pub settings_recording_hotkey: bool,
+    pub settings_hotkey_status: Option<String>,
     pub preview_path: Option<PathBuf>,
 
     pub settings: Settings,
@@ -447,6 +450,8 @@ impl InternModel {
         backend: Arc<dyn AsyncBackend>,
     ) -> Self {
         let draft = settings.typesafe_api_key.clone();
+        let debounce_ms = settings.clamped_debounce_ms();
+        let deep_ms = (debounce_ms / 2).clamp(50, 500);
         let mut model = Self {
             query: String::new(),
             scope: SearchScope::All,
@@ -469,12 +474,14 @@ impl InternModel {
             settings_visible: false,
             settings_api_key_draft: draft,
             settings_history_cleared: false,
+            settings_recording_hotkey: false,
+            settings_hotkey_status: None,
             preview_path: None,
             settings,
             settings_path,
             library,
-            judgment_delay: Duration::from_millis(350),
-            deep_search_delay: Duration::from_millis(200),
+            judgment_delay: Duration::from_millis(debounce_ms),
+            deep_search_delay: Duration::from_millis(deep_ms),
             should_hide: false,
             should_quit: false,
             index: Vec::new(),
@@ -683,6 +690,8 @@ impl InternModel {
         self.actions_visible = false;
         self.saving_workspace = false;
         self.settings_visible = false;
+        self.settings_recording_hotkey = false;
+        self.settings_hotkey_status = None;
         self.preview_path = None;
         self.workspace_name.clear();
         self.status = None;
@@ -783,11 +792,46 @@ impl InternModel {
     pub fn open_settings(&mut self) {
         self.settings_api_key_draft = self.settings.typesafe_api_key.clone();
         self.settings_history_cleared = false;
+        self.settings_recording_hotkey = false;
+        self.settings_hotkey_status = None;
         self.settings_visible = true;
         self.actions_visible = false;
         self.saving_workspace = false;
         self.confirmation = None;
         self.preview_path = None;
+    }
+
+    pub fn adjust_debounce_ms(&mut self, delta: i64) {
+        let current = self.settings.clamped_debounce_ms() as i64;
+        let next = (current + delta).clamp(MIN_DEBOUNCE_MS as i64, MAX_DEBOUNCE_MS as i64) as u64;
+        self.set_debounce_ms(next);
+    }
+
+    pub fn set_debounce_ms(&mut self, ms: u64) {
+        let clamped = ms.clamp(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS);
+        self.settings.debounce_ms = clamped;
+        self.judgment_delay = Duration::from_millis(clamped);
+        self.deep_search_delay = Duration::from_millis((clamped / 2).clamp(50, 500));
+        self.persist_settings();
+    }
+
+    pub fn set_hotkey(&mut self, raw: &str, apply_to_compositor: bool) {
+        self.settings_recording_hotkey = false;
+        let Some(spec) = HotkeySpec::parse(raw) else {
+            self.settings_hotkey_status = Some("Invalid keybinding.".to_string());
+            return;
+        };
+        let display = spec.display();
+        self.settings.hotkey = display.clone();
+        self.persist_settings();
+        if apply_to_compositor {
+            match apply_compositor_hotkey(&display) {
+                Ok(msg) => self.settings_hotkey_status = Some(msg),
+                Err(err) => self.settings_hotkey_status = Some(err),
+            }
+        } else {
+            self.settings_hotkey_status = Some(format!("Saved {display}"));
+        }
     }
 
     pub fn save_api_key(&mut self) {

@@ -6,6 +6,7 @@ pub mod context;
 pub mod deep_search;
 pub mod executor;
 pub mod fuzzy;
+pub mod hotkey;
 pub mod index_store;
 pub mod ipc;
 pub mod jev_client;
