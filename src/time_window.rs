@@ -43,7 +43,7 @@ fn ago_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:from\s+)?(\d+|(?:a\s+)?(?:couple(?:\s+of)?|few)|a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+(days?|weeks?|months?)\s+ago\b",
+            r"(?i)\b(?:(?:from|since)\s+)?(\d+|(?:a\s+)?(?:couple(?:\s+of)?|few)|a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+(days?|weeks?|months?)\s+ago\b",
         )
         .expect("valid ago regex")
     })
@@ -235,10 +235,15 @@ impl TimeWindow {
                 let end = target.succ_opt()?;
                 (local_at(tz, target, 0), local_at(tz, end, 0))
             };
+            let until = if full.as_str().to_lowercase().starts_with("since ") {
+                None
+            } else {
+                Some(until)
+            };
             return Some(Self {
                 phrase: full.as_str().to_string(),
                 since,
-                until: Some(until),
+                until,
                 remainder: remove_span(query, full.start(), full.end()),
             });
         }

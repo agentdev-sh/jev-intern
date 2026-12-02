@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -46,7 +46,13 @@ impl Executor {
                 path,
                 exec,
                 terminal,
-            } => Self::launch_app(&candidate.title, path, exec.as_deref(), *terminal),
+            } => Self::launch_app(
+                &candidate.title,
+                path,
+                exec.as_deref(),
+                candidate.icon.as_deref(),
+                *terminal,
+            ),
             Payload::File { path } => Self::open_target(&path.to_string_lossy(), &candidate.title),
             Payload::Url { url } => Self::open_target(url, &candidate.title),
             Payload::Group { members } => {
@@ -220,40 +226,39 @@ impl Executor {
             .collect()
     }
 
+    pub fn file_uri(path: &Path) -> Option<String> {
+        Url::from_file_path(path).ok().map(|u| u.to_string())
+    }
+
     /// Reveal a file in the user's file manager via `org.freedesktop.FileManager1` or fallback.
     pub fn reveal_file(path: &Path) -> Outcome {
         if !path.exists() {
             return Outcome::err("File no longer exists.");
         }
-        let uri = format!(
-            "file://{}",
-            percent_encoding::utf8_percent_encode(
-                &path.to_string_lossy(),
-                percent_encoding::CONTROLS
-            )
-        );
         // Try Freedesktop FileManager1 D-Bus via gdbus (selects the actual file!)
         if command_exists("gdbus") {
-            let arg = format!("['{}']", uri.replace('\'', "\\'"));
-            let status = Command::new("gdbus")
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.FileManager1",
-                    "--object-path",
-                    "/org/freedesktop/FileManager1",
-                    "--method",
-                    "org.freedesktop.FileManager1.ShowItems",
-                    &arg,
-                    "",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                return Outcome::ok("Revealed in file manager");
+            if let Some(uri) = Self::file_uri(path) {
+                let arg = format!("['{}']", uri.replace('\'', "\\'"));
+                let status = Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.FileManager1",
+                        "--object-path",
+                        "/org/freedesktop/FileManager1",
+                        "--method",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        &arg,
+                        "",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if status.is_ok_and(|s| s.success()) {
+                    return Outcome::ok("Revealed in file manager");
+                }
             }
         }
         // Fallback: open parent directory with xdg-open
@@ -297,9 +302,15 @@ impl Executor {
         false
     }
 
-    fn launch_app(title: &str, path: &Path, exec: Option<&str>, terminal: bool) -> Outcome {
+    fn launch_app(
+        title: &str,
+        path: &Path,
+        exec: Option<&str>,
+        icon: Option<&str>,
+        terminal: bool,
+    ) -> Outcome {
         if let Some(exec_line) = exec {
-            let args = parse_desktop_exec(exec_line);
+            let args = expand_desktop_exec(exec_line, title, path, icon);
             if let Some((program, rest)) = args.split_first() {
                 if terminal {
                     if let Some(term) = find_terminal() {
@@ -352,7 +363,13 @@ impl Executor {
             });
         }
         match cmd.spawn() {
-            Ok(_) => Outcome::ok(success),
+            Ok(mut child) => {
+                // Reap the spawned child in a lightweight background thread so it never becomes a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Outcome::ok(success)
+            }
             Err(e) => Outcome::err(format!("Failed to launch {program}: {e}")),
         }
     }
@@ -513,19 +530,18 @@ impl Executor {
         let Some(data_local) = dirs::data_local_dir() else {
             return Outcome::err("Could not locate Trash folder.");
         };
-        let trash = data_local.join("Trash");
-        for sub in ["files", "info"] {
-            let dir = trash.join(sub);
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let _ = if p.is_dir() && !p.is_symlink() {
-                        fs::remove_dir_all(&p)
-                    } else {
-                        fs::remove_file(&p)
-                    };
-                }
-            }
+        Self::empty_trash_dir(&data_local.join("Trash"))
+    }
+
+    /// Empties a Freedesktop Trash directory (`files/` first, then `info/`).
+    /// Propagates enumeration/deletion failures and stops before removing `info/` metadata
+    /// if deleting any trashed item fails.
+    pub fn empty_trash_dir(trash: &Path) -> Outcome {
+        if let Err(err) = remove_dir_contents(&trash.join("files")) {
+            return Outcome::err(format!("Could not empty Trash files: {err}"));
+        }
+        if let Err(err) = remove_dir_contents(&trash.join("info")) {
+            return Outcome::err(format!("Could not clear Trash metadata: {err}"));
         }
         Outcome::ok("Emptied Trash")
     }
@@ -546,45 +562,117 @@ impl Executor {
             Ok(c) => c,
             Err(e) => return Outcome::err(format!("{executable}: {e}")),
         };
+
+        // Drain stdout and stderr concurrently so chatty scripts never deadlock on full OS pipes.
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, 0)));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, 65_536)));
+
         let started = Instant::now();
-        loop {
+        let exit_status = loop {
             match child.try_wait() {
-                Ok(Some(status)) => {
-                    if status.success() {
-                        return Outcome::ok(success);
-                    }
-                    let stderr = child
-                        .wait_with_output()
-                        .ok()
-                        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-                        .unwrap_or_default();
-                    let msg = if stderr.is_empty() {
-                        format!(
-                            "The action exited with status {}.",
-                            status.code().unwrap_or(-1)
-                        )
-                    } else {
-                        stderr.chars().take(256).collect()
-                    };
-                    return Outcome::err(msg);
-                }
+                Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
                     if started.elapsed() >= timeout {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
                         return Outcome::err("The action timed out.");
                     }
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                Err(e) => return Outcome::err(e.to_string()),
+                Err(e) => break Err(e),
             }
+        };
+
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        match exit_status {
+            Ok(status) if status.success() => Outcome::ok(success),
+            Ok(status) => {
+                let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+                let msg = if stderr.is_empty() {
+                    format!(
+                        "The action exited with status {}.",
+                        status.code().unwrap_or(-1)
+                    )
+                } else {
+                    stderr.chars().take(256).collect()
+                };
+                Outcome::err(msg)
+            }
+            Err(e) => Outcome::err(e.to_string()),
         }
     }
 }
 
-/// Parses a Freedesktop `.desktop` `Exec=` command string, stripping `%u`, `%U`, `%f`, `%F`, `%i`,
-/// `%c`, `%k` field codes and handling quotes.
+fn remove_dir_contents(dir: &Path) -> std::io::Result<()> {
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let entry = entry_res?;
+                let p = entry.path();
+                let meta = fs::symlink_metadata(&p)?;
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    fs::remove_dir_all(&p)?;
+                } else {
+                    fs::remove_file(&p)?;
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn drain_bounded<R: Read>(mut reader: R, max_retain: usize) -> Vec<u8> {
+    let mut retained = Vec::new();
+    let mut buf = [0u8; 8_192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if retained.len() < max_retain {
+                    let take = (max_retain - retained.len()).min(n);
+                    retained.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    retained
+}
+
+/// Parses a Freedesktop `.desktop` `Exec=` command string without desktop metadata.
 pub fn parse_desktop_exec(exec: &str) -> Vec<String> {
+    expand_desktop_exec(exec, "", Path::new(""), None)
+}
+
+/// Parses and expands a Freedesktop `.desktop` `Exec=` command string:
+/// - Expands `%c` (entry Name), `%k` (desktop file path), and `%i` (`--icon <icon>`).
+/// - Strips optional file/URL/deprecated codes (`%f`, `%F`, `%u`, `%U`, `%d`, `%D`, `%n`, `%N`, `%v`, `%m`).
+/// - Unescapes `%%` to `%`.
+pub fn expand_desktop_exec(
+    exec: &str,
+    title: &str,
+    desktop_path: &Path,
+    icon: Option<&str>,
+) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -612,22 +700,63 @@ pub fn parse_desktop_exec(exec: &str) -> Vec<String> {
         tokens.push(current);
     }
 
+    let path_str = desktop_path.to_string_lossy();
     let mut out = Vec::new();
     for tok in tokens {
-        if matches!(
-            tok.as_str(),
-            "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
-        ) {
-            continue;
+        match tok.as_str() {
+            "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => continue,
+            "%i" => {
+                if let Some(ic) = icon.filter(|s| !s.is_empty()) {
+                    out.push("--icon".to_string());
+                    out.push(ic.to_string());
+                }
+                continue;
+            }
+            "%c" => {
+                if !title.is_empty() {
+                    out.push(title.to_string());
+                }
+                continue;
+            }
+            "%k" => {
+                if !path_str.is_empty() {
+                    out.push(path_str.to_string());
+                }
+                continue;
+            }
+            _ => {}
         }
-        let cleaned = tok
-            .replace("%%", "%")
-            .replace("%u", "")
-            .replace("%U", "")
-            .replace("%f", "")
-            .replace("%F", "");
-        if !cleaned.is_empty() {
-            out.push(cleaned);
+        // Handle inline field codes and %% escaping cleanly in a single pass.
+        let mut expanded = String::with_capacity(tok.len());
+        let mut it = tok.chars().peekable();
+        while let Some(ch) = it.next() {
+            if ch == '%' {
+                if let Some(&next) = it.peek() {
+                    match next {
+                        '%' => {
+                            it.next();
+                            expanded.push('%');
+                        }
+                        'c' => {
+                            it.next();
+                            expanded.push_str(title);
+                        }
+                        'k' => {
+                            it.next();
+                            expanded.push_str(&path_str);
+                        }
+                        'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'v' | 'm' => {
+                            it.next();
+                        }
+                        _ => expanded.push('%'),
+                    }
+                    continue;
+                }
+            }
+            expanded.push(ch);
+        }
+        if !expanded.is_empty() {
+            out.push(expanded);
         }
     }
     out

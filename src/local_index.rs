@@ -111,33 +111,20 @@ impl LocalIndex {
         let mut seen_names = HashSet::new();
         let mut apps = Vec::new();
 
-        for dir in directories {
+        for root in directories {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(read_dir) = fs::read_dir(dir) else {
-                continue;
-            };
-            let mut entries: Vec<PathBuf> = read_dir
-                .filter_map(|e| e.ok().map(|de| de.path()))
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("desktop"))
-                .collect();
-            entries.sort();
-
-            for path in entries {
+            let desktop_files = collect_desktop_files(root, cancel);
+            for (desktop_id, path) in desktop_files {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let desktop_id = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                if desktop_id.is_empty() || !seen_ids.insert(desktop_id.clone()) {
+                if desktop_id.is_empty() || !seen_ids.insert(desktop_id) {
                     continue;
                 }
                 if let Some(candidate) = parse_desktop_entry(&path, current_desktops) {
-                    // Avoid duplicate visible entries with the exact same canonical path or title+exec
+                    // Avoid duplicate visible entries with the exact same title + exec
                     let dedup_key = format!(
                         "{}:{}",
                         candidate.title.to_lowercase(),
@@ -243,6 +230,7 @@ impl LocalIndex {
         queue.push_back((root.to_path_buf(), 0));
         let mut inspected = 0usize;
         let mut results = Vec::new();
+        let trim_threshold = Self::MAX_ENTRIES_PER_FOLDER * 2;
 
         while let Some((dir, depth)) = queue.pop_front() {
             if inspected >= Self::MAX_SCANNED_ENTRIES || cancel.load(Ordering::Relaxed) {
@@ -251,11 +239,13 @@ impl LocalIndex {
             let Ok(read_dir) = fs::read_dir(&dir) else {
                 continue;
             };
-            let mut entries: Vec<(PathBuf, bool, SystemTime)> = Vec::new();
+            let mut entries: Vec<(PathBuf, bool, SystemTime)> =
+                Vec::with_capacity(Self::MAX_ENTRIES_PER_FOLDER.min(64));
             for entry in read_dir.flatten() {
-                if cancel.load(Ordering::Relaxed) {
+                if inspected >= Self::MAX_SCANNED_ENTRIES || cancel.load(Ordering::Relaxed) {
                     break;
                 }
+                inspected += 1;
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_lowercase();
                 if name.starts_with('.') || SKIPPED_FOLDER_NAMES.contains(&name.as_str()) {
@@ -270,16 +260,19 @@ impl LocalIndex {
                 }
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 entries.push((path, ft.is_dir(), modified));
+                if entries.len() >= trim_threshold {
+                    entries.sort_by(|a, b| b.2.cmp(&a.2));
+                    entries.truncate(Self::MAX_ENTRIES_PER_FOLDER);
+                }
             }
             if entries.len() > Self::MAX_ENTRIES_PER_FOLDER {
                 entries.sort_by(|a, b| b.2.cmp(&a.2));
                 entries.truncate(Self::MAX_ENTRIES_PER_FOLDER);
             }
             for (path, is_dir, _) in entries {
-                if inspected >= Self::MAX_SCANNED_ENTRIES || cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                inspected += 1;
                 results.push(path.clone());
                 if is_dir && depth < Self::MAX_SCAN_DEPTH {
                     queue.push_back((path, depth + 1));
@@ -550,6 +543,70 @@ impl LocalIndex {
         }
         out
     }
+}
+
+fn collect_desktop_files(root: &Path, cancel: &AtomicBool) -> Vec<(String, PathBuf)> {
+    const MAX_APP_SCAN_DEPTH: usize = 6;
+    const MAX_APP_ENTRIES: usize = 4_000;
+    let Ok(root_meta) = fs::metadata(root) else {
+        return Vec::new();
+    };
+    if !root_meta.is_dir() {
+        return Vec::new();
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut inspected = 0usize;
+    let mut found = Vec::new();
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if inspected >= MAX_APP_ENTRIES || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in read_dir.flatten() {
+            if inspected >= MAX_APP_ENTRIES || cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            inspected += 1;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            children.push(entry.path());
+        }
+        children.sort();
+        for path in children {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() && !ft.is_symlink() {
+                if depth < MAX_APP_SCAN_DEPTH {
+                    queue.push_back((path, depth + 1));
+                }
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) == Some("desktop") {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let desktop_id = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    found.push((desktop_id, path));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
 }
 
 fn plural(count: u64, unit: &str) -> String {

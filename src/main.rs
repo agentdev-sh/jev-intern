@@ -129,18 +129,32 @@ fn start_daemon(initial_show: bool, initial_settings: bool, local_only_override:
         backend,
     );
 
-    let ipc_listener = ipc::bind_listener().ok();
+    let ipc_listener = match ipc::bind_listener() {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("intern: another instance is already running or IPC socket could not be bound: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let tx_tray = tx.clone();
     tray::spawn_tray(rt.handle(), move |cmd| {
         let _ = tx_tray.send(AppMessage::Ipc(cmd));
     });
 
-    if let Err(err) = run_wayland_app(model, initial_show, initial_settings, rx, ipc_listener) {
+    let run_result = run_wayland_app(
+        model,
+        initial_show,
+        initial_settings,
+        rx,
+        Some(ipc_listener),
+    );
+
+    // Clean up our own socket on exit
+    let _ = std::fs::remove_file(ipc::socket_path());
+
+    if let Err(err) = run_result {
         eprintln!("intern: {err}");
         std::process::exit(1);
     }
-
-    // Clean up socket on clean exit
-    let _ = std::fs::remove_file(ipc::socket_path());
 }

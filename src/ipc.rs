@@ -53,7 +53,19 @@ pub fn send_command(cmd: IpcCommand) -> std::io::Result<()> {
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let mut reply = String::new();
-    let _ = reader.read_line(&mut reply);
+    let n = reader.read_line(&mut reply)?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Intern daemon closed connection without acknowledging command",
+        ));
+    }
+    if reply.trim() != "ok" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unexpected daemon response: {}", reply.trim()),
+        ));
+    }
     Ok(())
 }
 

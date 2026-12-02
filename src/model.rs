@@ -1158,7 +1158,15 @@ impl InternModel {
         match event {
             ModelEvent::LoadedCachedIndex(candidates) => {
                 if self.index.is_empty() {
-                    self.replace_index(candidates);
+                    let filtered = if self.settings.include_browser_history {
+                        candidates
+                    } else {
+                        candidates
+                            .into_iter()
+                            .filter(|c| c.kind != ActionKind::OpenUrl)
+                            .collect()
+                    };
+                    self.replace_index(filtered);
                 }
             }
             ModelEvent::IndexBuilt {

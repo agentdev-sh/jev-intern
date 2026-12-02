@@ -15,6 +15,9 @@ pub struct HotkeySpec {
 
 impl HotkeySpec {
     pub fn parse(raw: &str) -> Option<Self> {
+        if raw.chars().any(char::is_control) {
+            return None;
+        }
         let mut ctrl = false;
         let mut alt = false;
         let mut shift = false;
@@ -28,12 +31,20 @@ impl HotkeySpec {
                 "shift" => shift = true,
                 "super" | "mod" | "mod4" | "meta" | "win" | "logo" => super_key = true,
                 other => {
+                    if key.is_some() {
+                        return None;
+                    }
                     key = Some(normalize_key_name(other));
                 }
             }
         }
         let key = key?;
-        if key.is_empty() {
+        if key.is_empty()
+            || key.len() > 32
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return None;
         }
         Some(Self {
@@ -248,7 +259,7 @@ pub fn update_niri_config(path: &Path, spec: &HotkeySpec) -> Result<(), String> 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not create niri config dir: {e}"))?;
     }
-    fs::write(path, updated).map_err(|e| format!("Could not update Niri config: {e}"))
+    write_atomic_text(path, &updated).map_err(|e| format!("Could not update Niri config: {e}"))
 }
 
 pub fn patch_niri_kdl(content: &str, bind_line: &str) -> String {
@@ -320,7 +331,18 @@ pub fn update_line_config(path: &Path, marker: &str, line: &str) -> Result<(), S
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    fs::write(path, out).map_err(|e| format!("Could not write config: {e}"))
+    write_atomic_text(path, &out).map_err(|e| format!("Could not write config: {e}"))
+}
+
+fn write_atomic_text(path: &Path, content: &str) -> std::io::Result<()> {
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    fs::write(&tmp, content)?;
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp, perms);
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn strip_kdl_comment(line: &str) -> &str {

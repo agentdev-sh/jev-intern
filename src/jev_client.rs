@@ -120,6 +120,7 @@ impl JevClient {
             tokio::process::Command::new("op")
                 .args(["read", "--no-newline", &reference])
                 .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
                 .output(),
         )
         .await

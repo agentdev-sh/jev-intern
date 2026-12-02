@@ -5,6 +5,7 @@ After=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/bin/intern --daemon
+KillMode=process
 Restart=on-failure
 RestartSec=2
 

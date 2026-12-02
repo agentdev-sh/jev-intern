@@ -14,7 +14,7 @@ use intern::calculator::Calculator;
 use intern::candidate::{ActionKind, Candidate, Payload, SystemToggle};
 use intern::config::Settings;
 use intern::deep_search::{DeepSearch, RecentlyUsedXbel};
-use intern::executor::{parse_desktop_exec, Executor};
+use intern::executor::{expand_desktop_exec, parse_desktop_exec, Executor};
 use intern::fuzzy::{Document, Fuzzy, Query};
 use intern::hotkey::{patch_niri_kdl, HotkeySpec};
 use intern::index_store::IndexStore;
@@ -967,4 +967,154 @@ fn configurable_debounce_and_hotkey_compositor_patching() {
     );
     assert!(!updated.contains("Mod+Space"));
     assert!(updated.contains("Alt+Space { spawn \"intern\" \"toggle\"; } // intern-hotkey"));
+
+    // Rejects injection attempts in hotkey key names
+    assert!(HotkeySpec::parse("Alt+Space { spawn \"bad\"; }").is_none());
+    assert!(HotkeySpec::parse("Alt+Space\nMod+Q").is_none());
+}
+
+#[test]
+fn pr_review_regressions_trash_uri_exec_pipes_cache_apps_and_time_window() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Trash cleanup stops before removing info/ when files/ deletion fails
+    let tmp = TempDir::new().unwrap();
+    let trash = tmp.path().join("Trash");
+    let files_dir = trash.join("files");
+    let info_dir = trash.join("info");
+    fs::create_dir_all(&files_dir).unwrap();
+    fs::create_dir_all(&info_dir).unwrap();
+    let trapped_dir = files_dir.join("locked");
+    fs::create_dir_all(&trapped_dir).unwrap();
+    fs::write(trapped_dir.join("keep.txt"), b"data").unwrap();
+    let meta_file = info_dir.join("locked.trashinfo");
+    fs::write(&meta_file, b"[Trash Info]\nPath=/tmp/locked\n").unwrap();
+    // Make locked dir non-writable so removing files/locked fails (for non-root)
+    fs::set_permissions(&trapped_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let res = Executor::empty_trash_dir(&trash);
+    // Restore permissions immediately for TempDir cleanup
+    let _ = fs::set_permissions(&trapped_dir, fs::Permissions::from_mode(0o700));
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(!res.succeeded);
+        assert!(meta_file.exists(), "info metadata must be preserved if files/ deletion fails");
+    }
+
+    // 2. Cached browser history is filtered when include_browser_history is false,
+    //    while pinned links from PersonalLibrary remain visible.
+    let cached_url = Candidate::new(
+        "url:https://secret.example.com/page",
+        "Secret History Page",
+        "secret.example.com · visited 5 min ago",
+        ActionKind::OpenUrl,
+        vec!["secret".into(), "link".into()],
+        Payload::Url {
+            url: "https://secret.example.com/page".into(),
+        },
+    );
+    let pinned_url = Candidate::new(
+        "url:https://pinned.example.com/",
+        "Pinned Docs",
+        "pinned.example.com · Saved link",
+        ActionKind::OpenUrl,
+        vec!["pinned".into(), "link".into()],
+        Payload::Url {
+            url: "https://pinned.example.com/".into(),
+        },
+    );
+    let mut lib = PersonalLibrary::in_memory();
+    lib.toggle_pin(&pinned_url);
+    let mut model = InternModel::new(
+        Settings {
+            include_browser_history: false,
+            ..Settings::default()
+        },
+        None,
+        lib,
+        None,
+        Arc::new(NullBackend),
+    );
+    model.handle_event(ModelEvent::LoadedCachedIndex(vec![
+        cached_url.clone(),
+        SystemToggle::ToggleDarkMode.candidate(),
+    ]));
+    model.set_query("secret".into());
+    assert!(!model.hits.iter().any(|h| h.id() == cached_url.id));
+    model.set_query("pinned".into());
+    assert!(model.hits.iter().any(|h| h.id() == pinned_url.id));
+
+    // 3. URI encoding escapes #, ?, and % in filenames
+    let special = tmp.path().join("report#final?v=1%20.pdf");
+    let uri = Executor::file_uri(&special).unwrap();
+    assert!(uri.contains("report%23final%3Fv=1%2520.pdf"), "uri was: {uri}");
+
+    // 4. Desktop Exec expansion handles %c, %k, %i, and %%
+    let desktop_path = tmp.path().join("org.example.App.desktop");
+    let expanded = expand_desktop_exec(
+        "myapp --title %c --desktop %k %i --fmt 100%% %U",
+        "My App",
+        &desktop_path,
+        Some("my-app-icon"),
+    );
+    assert_eq!(
+        expanded,
+        vec![
+            "myapp",
+            "--title",
+            "My App",
+            "--desktop",
+            desktop_path.to_string_lossy().as_ref(),
+            "--icon",
+            "my-app-icon",
+            "--fmt",
+            "100%",
+        ]
+    );
+
+    // 5. run_process drains large stdout/stderr concurrently without pipe deadlock
+    let out = Executor::run_process(
+        "/bin/sh",
+        &[
+            "-c",
+            "head -c 200000 /dev/zero | tr '\\0' 'a'; head -c 200000 /dev/zero | tr '\\0' 'b' >&2",
+        ],
+        Duration::from_secs(5),
+        "Drained",
+    );
+    assert!(out.succeeded, "expected success, got: {}", out.message);
+
+    // 6. Nested .desktop directories and Freedesktop '-' desktop ID overrides
+    let user_apps = tmp.path().join("user_apps");
+    let sys_apps = tmp.path().join("sys_apps");
+    let nested_sys = sys_apps.join("wine/Programs");
+    fs::create_dir_all(&user_apps).unwrap();
+    fs::create_dir_all(&nested_sys).unwrap();
+    fs::write(
+        nested_sys.join("Notepad.desktop"),
+        "[Desktop Entry]\nType=Application\nName=System Notepad\nExec=wine notepad\n",
+    )
+    .unwrap();
+    fs::write(
+        user_apps.join("wine-Programs-Notepad.desktop"),
+        "[Desktop Entry]\nType=Application\nName=User Notepad\nExec=wine notepad\n",
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let found_apps = LocalIndex::scan_apps_in(
+        &[user_apps, sys_apps],
+        &HashSet::new(),
+        &cancel,
+    );
+    assert_eq!(found_apps.len(), 1);
+    assert_eq!(found_apps[0].title, "User Notepad");
+
+    // 7. `since two days ago` leaves `until` unset so yesterday and today match
+    let now = Utc.with_ymd_and_hms(2026, 6, 15, 15, 0, 0).unwrap();
+    let win = TimeWindow::parse_in_tz("files opened since two days ago", now, &Utc)
+        .expect("should parse since two days ago");
+    assert!(win.until.is_none());
+    assert_eq!(win.remainder, "files opened");
+    assert!(win.contains(0.1, now)); // today
+    assert!(win.contains(1.0, now)); // yesterday
+    assert!(win.contains(2.0, now)); // two days ago
+    assert!(!win.contains(4.0, now)); // four days ago
 }
